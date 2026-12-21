@@ -1,8 +1,0 @@
-{
-  "events_hash": "b15d4ab6b8f744970e3b1e13c888a305261ff4cd398daa49f257619d3bcb95ea",
-  "events_read": 5,
-  "fixture": "smoke",
-  "row_count": 155,
-  "rows_file": "trading_smoke_rows.json",
-  "seq": 155
-}
