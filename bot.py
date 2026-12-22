@@ -301,9 +301,30 @@ async def hook(req):
         return web.json_response({"ok": False}, status=400)
     return web.json_response({"ok": True})
 
+async def connect_db():
+    """Tries DATABASE_URL then DATABASE_PUBLIC_URL. Prints the host only, never the password."""
+    for attempt in range(1, 6):
+        for name in ("DATABASE_URL", "DATABASE_PUBLIC_URL"):
+            url = os.getenv(name, "").strip().strip("\"'")
+            if not url:
+                print(f"{name}: missing")
+                continue
+            if not url.startswith(("postgres://", "postgresql://")):
+                print(f"{name}: not a postgres URL (unresolved reference or wrong value)")
+                continue
+            host = url.split("@")[-1].split("/")[0]
+            try:
+                pool = await asyncpg.create_pool(url, timeout=15)
+                print(f"DB connected via {name} ({host})")
+                return pool
+            except Exception as e:
+                print(f"{name} failed, host={host!r}: {type(e).__name__} (try {attempt}/5)")
+        await asyncio.sleep(3)
+    raise SystemExit("Database unreachable: set DATABASE_URL to ${{Postgres.DATABASE_PUBLIC_URL}} (use your Postgres service name)")
+
 async def main():
     global db, http
-    db = await asyncpg.create_pool(os.environ["DATABASE_URL"])
+    db = await connect_db()
     await db.execute("""create table if not exists settings(k text primary key, v text);
         create table if not exists trades(id serial primary key, symbol text, entry float8, qty float8, left_qty float8,
         sl float8, tp1 float8, tp2 float8, got1 bool default false, pnl float8, opened timestamptz default now(), closed timestamptz)""")
