@@ -1,4 +1,4 @@
-import asyncio, os, time
+import asyncio, json, os, time
 import aiohttp, asyncpg
 from aiohttp import web
 
@@ -187,7 +187,7 @@ async def settings():
     await say(f"⚙️ الإعدادات\nالرصيد: {s['balance']}\nنسبة الصفقة: {s['pct']}%\nالعملات: {s['symbols']}\nالفريم: {s['tf']}\nالعمولة: {s['fee']}%\nمصدر الإشارة: {s['source']}", [
         [("💰 الرصيد", "ask:balance"), ("📐 نسبة الصفقة", "ask:pct")],
         [("🪙 العملات", "ask:symbols"), ("💸 العمولة", "ask:fee")],
-        [("1m", "tf:1min"), ("5m", "tf:5min"), ("15m", "tf:15min")],
+        [("1m", "tf:1min"), ("3m", "tf:3min"), ("5m", "tf:5min"), ("15m", "tf:15min")],
         [("🔁 داخلي / ويب هوك", "source")],
         [("🗑 تصفير الحساب", "reset?"), ("🏠 القائمة", "menu")]])
 
@@ -281,23 +281,51 @@ async def telegram():
             print("telegram", type(e).__name__)
             await asyncio.sleep(5)
 
+async def chart_risk(sym):
+    """Stop distance for a buy that arrives without levels (same rule as the indicator)."""
+    tf = await cfg("tf")
+    rows = await market(f"candles?symbol={sym}&granularity={tf}&limit=100")
+    ms = int(tf.replace("min", "")) * 60000
+    c = sorted([int(r[0]), *map(float, r[1:6])] for r in rows)
+    c = [x for x in c if x[0] + ms <= time.time() * 1000]
+    atr = sum(max(c[i][2] - c[i][3], abs(c[i][2] - c[i-1][4]), abs(c[i][3] - c[i-1][4])) for i in range(-14, 0)) / 14
+    return min(max(c[-1][4] - (min(x[3] for x in c[-5:]) - 0.2 * atr), 0.8 * atr), 2.5 * atr)
+
+def classify(d):
+    msg = str(d.get("message", ""))
+    if "الهدف الأول" in msg:
+        return "half"
+    if "الهدف الثاني" in msg or "الوقف" in msg:
+        return "sell"
+    if "شراء" in msg:
+        return "buy"
+    return str(d.get("action", "")).lower()
+
 async def hook(req):
     if req.match_info["secret"] != SECRET:
+        print("hook: wrong secret")
         return web.Response(status=403)
     try:
-        d = await req.json()
-        sym = d["symbol"].upper()
+        d = json.loads(await req.text())
+        sym = "".join(ch for ch in d["symbol"].split(":")[-1].upper() if ch.isalnum())
+        action = classify(d)
+        print("hook:", sym, action)
         if await cfg("running") != "1" or await cfg("source") != "webhook":
+            await say(f"⚠️ وصلت إشارة {sym} ولم تنفذ: شغّل البوت واختر المصدر webhook")
             return web.json_response({"ok": False, "error": "disabled"}, status=409)
-        if d["action"] == "buy":
-            await open_trade(sym, float(d["sl"]), float(d["tp1"]), float(d["tp2"]))
-        elif d["action"] == "sell":
+        if action == "buy":
+            if "sl" in d:
+                await open_trade(sym, float(d["sl"]), float(d["tp1"]), float(d["tp2"]))
+            else:
+                await open_trade(sym, risk=await chart_risk(sym))
+        elif action in ("half", "sell"):
             t = await db.fetchrow("select id from trades where symbol=$1 and closed is null", sym)
             if t:
-                await sell(t["id"], 1, "إشارة خروج", await price(sym))
+                await sell(t["id"], 0.5 if action == "half" else 1, "إشارة المؤشر", await price(sym))
         else:
-            raise ValueError
-    except Exception:
+            raise ValueError("unknown action")
+    except Exception as e:
+        print("hook error:", type(e).__name__, e)
         return web.json_response({"ok": False}, status=400)
     return web.json_response({"ok": True})
 

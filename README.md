@@ -4,11 +4,12 @@
 3. في Variables ضع القيم الموجودة في .env.example (مفاتيح Bitget غير مطلوبة).
 4. شغّل نسخة واحدة فقط، ثم أرسل /start للبوت.
 
-## ويب هوك (اختياري)
-اختر "ويب هوك" من الإعدادات. POST إلى:
-`https://pumpgrok-production.up.railway.app/webhook/WEBHOOK_SECRET`
+## تنبيهات شارتاڤيا
+من البوت: المصدر webhook، ثم تشغيل.
 
-{"action":"buy","symbol":"BTCUSDT","sl":1,"tp1":2,"tp2":3}
-{"action":"sell","symbol":"BTCUSDT"}
+رابط الويب هوك:
+`https://pumpgrok-production-5fdce87f.up.railway.app/webhook/WEBHOOK_SECRET`
 
-استبدل 1 و2 و3 بأسعار حقيقية.
+رسالة التنبيه:
+
+    {"symbol":"{{ticker}}","message":"{{message}}"}
