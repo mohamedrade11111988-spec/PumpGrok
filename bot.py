@@ -1,4 +1,4 @@
-import asyncio, json, os, secrets, time
+import asyncio, json, os, re, secrets, time
 import aiohttp, asyncpg
 from aiohttp import web
 import exchange as ex
@@ -522,13 +522,45 @@ def classify(d):
         return "buy"
     return str(d.get("action", "")).lower()
 
+EXCHANGES = ("BINANCEUS", "BINANCE", "BYBIT", "BITGET", "OKX", "OKEX", "MEXC", "KUCOIN", "COINBASE", "GATEIO", "KRAKEN", "HTX", "HUOBI", "BINGX", "CRYPTO", "BITSTAMP", "BITFINEX")
+
+def names(raw):
+    """Possible Bitget symbols for a chart ticker, most literal first. Never guesses part of a coin name."""
+    text = str(raw).upper().split(":")[-1].strip()
+    text = re.sub(r"(\.P|[-_ ]?(PERP|SWAP|SPOT))$", "", text)
+    text = re.sub(r"[^A-Z0-9]", "", text)
+    out = [text]
+    for x in EXCHANGES:
+        for t in list(out):
+            if t.startswith(x) and len(t) > len(x):
+                out.append(t[len(x):])
+    pairs = []
+    for t in out:
+        coin = re.sub(r"(USDT|USDC|USD)$", "", t)
+        for sym in (t if t.endswith("USDT") else None, coin + "USDT" if coin else None):
+            if sym and sym not in pairs:
+                pairs.append(sym)
+    return pairs
+
+async def bitget_symbol(raw):
+    listed = {t["symbol"] for t in await market("tickers")}
+    for sym in names(raw):
+        if sym in listed:
+            return sym
+    raise ValueError(f"العملة {raw} غير موجودة في Bitget Spot")
+
 async def hook(req):
     if req.match_info["secret"] != await secret():
         print("hook: wrong secret")
         return web.Response(status=403)
     try:
-        d = json.loads(await req.text())
-        sym = "".join(ch for ch in d["symbol"].split(":")[-1].upper() if ch.isalnum())
+        body = await req.text()
+        try:
+            d = json.loads(body)
+        except ValueError:
+            found = re.search(r"[A-Z0-9:/]+USDT", body)
+            d = {"symbol": found.group(0) if found else "", "message": body}
+        sym = await bitget_symbol(d.get("symbol", ""))
         action = classify(d)
         print("hook:", sym, action)
         if await cfg("running") != "1" or await cfg("source") != "webhook":
@@ -547,6 +579,7 @@ async def hook(req):
             raise ValueError("unknown action")
     except Exception as e:
         print("hook error:", type(e).__name__, e)
+        await say(f"⚠️ وصلت إشارة ولم تنفذ\nالسبب: {type(e).__name__}: {str(e)[:200]}")
         return web.json_response({"ok": False}, status=400)
     return web.json_response({"ok": True})
 
