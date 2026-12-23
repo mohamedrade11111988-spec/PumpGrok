@@ -2,7 +2,7 @@ import asyncio, json, os, secrets, time
 import aiohttp, asyncpg
 from aiohttp import web
 import exchange as ex
-import balance, sys
+import balance, live as panel, sys
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT = os.environ["TELEGRAM_CHAT_ID"]
@@ -119,7 +119,7 @@ async def account():
     locked = await db.fetchval("select coalesce(sum(entry*left_qty),0) from trades where closed is null and not live")
     return start, start + realized - locked, start + realized
 
-async def open_trade(sym, sl=None, tp1=None, tp2=None, risk=None):
+async def open_trade(sym, sl=None, tp1=None, tp2=None, risk=None, usdt=None):
     async with lock:
         if await db.fetchval("select 1 from trades where symbol=$1 and closed is null", sym):
             return
@@ -138,7 +138,7 @@ async def open_trade(sym, sl=None, tp1=None, tp2=None, risk=None):
             if lost <= -float(await cfg("maxloss")):
                 return await say(f"🛑 وصلت حد الخسارة اليومي (اليومي)، لن أشتري")
             cash = await ex.available(http, "USDT")
-            size = round(min(cash * float(await cfg("pct")) / 100, float(await cfg("maxorder"))) - 0.005, 2)
+            size = round(min(usdt or cash * float(await cfg("pct")) / 100, float(await cfg("maxorder")), cash) - 0.005, 2)
         else:
             _, cash, equity = await account()
             size = min(equity * float(await cfg("pct")) / 100, cash / (1 + fee))
@@ -365,18 +365,12 @@ async def button(d):
     elif d == "today":
         await say(await balance.today(me))
     elif d == "real":
-        if not ex.enabled():
-            return await say("أضف في Railway مفاتيح Bitget الثلاثة فقط: BITGET_API_KEY و BITGET_API_SECRET و BITGET_PASSPHRASE")
+        await panel.panel(me)
+    elif d.startswith("r:"):
         try:
-            usdt = f"{await ex.available(http, 'USDT'):.2f} USDT"
+            await panel.button(me, d)
         except Exception as e:
-            usdt = f"خطأ اتصال: {e}"
-        on = await cfg("live") == "1"
-        await say(f"🔴 قسم الحقيقي\nالوضع: {'حقيقي' if on else 'وهمي'}\nالمتاح: {usdt}\nأقصى صفقة: {await cfg('maxorder')}\nأقصى خسارة يومية: {await cfg('maxloss')}", [
-            [("الرجوع للوهمي", "paper") if on else ("تشغيل الحقيقي", "live?")],
-            [("أقصى صفقة", "ask:maxorder"), ("خسارة يومية", "ask:maxloss")],
-            [("📊 أداء الحقيقي", "livestats"), ("🚨 بيع الكل وإيقاف", "panic")],
-            [("🏠 القائمة", "menu")]])
+            await say(panel.explain(e))
     elif d == "live?":
         await say(f"⚠️ سيشتري بفلوس حقيقية، حتى {await cfg('maxorder')} USDT للصفقة. متأكد؟", [[("نعم، حقيقي", "live!"), ("إلغاء", "menu")]])
     elif d in ("live!", "paper"):
@@ -459,6 +453,8 @@ async def button(d):
 async def text_input(text):
     global waiting
     k = waiting
+    if k and k.startswith("r:"):
+        return await panel.text(sys.modules[__name__], text)
     if not k:
         return await menu()
     try:
