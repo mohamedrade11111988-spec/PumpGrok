@@ -1,12 +1,17 @@
 import asyncio, json, os, time
 import aiohttp, asyncpg
 from aiohttp import web
+import exchange as ex
+import balance, sys
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT = os.environ["TELEGRAM_CHAT_ID"]
 SECRET = os.environ["WEBHOOK_SECRET"]
 BITGET = "https://api.bitget.com/api/v2/spot/market/"
-DEFAULTS = dict(balance="1000", pct="10", symbols="BTCUSDT,ETHUSDT", tf="5min", fee="0.1", running="0", source="internal")
+DEFAULTS = dict(balance="1000", pct="10", symbols="BTCUSDT,ETHUSDT", tf="5min", fee="0.1", running="0", source="internal", live="0", maxorder="10", maxloss="5", maxopen="5", tp1r="1", tp2r="2", half="1", be="1", exit="both", report_day="", card="")
+MAX_ORDER = float(os.getenv("MAX_ORDER_USDT", "10"))
+MAX_LOSS = float(os.getenv("MAX_DAILY_LOSS", "5"))
+warned = {}
 db = http = None
 lock = asyncio.Lock()
 waiting = None
@@ -89,42 +94,100 @@ def signal(c):
     if cl[-1] > o[-1] and cl[-1] > h[-2] and (pull or div) and score >= 3 and rsi[-1] < 72:
         return min(max(cl[-1] - (min(l[-5:]) - 0.2 * atr), 0.8 * atr), 2.5 * atr)
 
+async def limit(key, env):
+    """The bot setting, never above the Railway ceiling."""
+    return min(float(await cfg(key)), env)
+
+async def note(reason, text):
+    """Trade message plus the balance after it."""
+    try:
+        text += "\n\n" + await balance.record(sys.modules[__name__], reason)
+    except Exception as e:
+        print("note", type(e).__name__)
+    await say(text)
+
 async def account():
     start = float(await cfg("balance"))
-    realized = await db.fetchval("select coalesce(sum(pnl),0) from trades")
-    locked = await db.fetchval("select coalesce(sum(entry*left_qty),0) from trades where closed is null")
+    realized = await db.fetchval("select coalesce(sum(pnl),0) from trades where not live")
+    locked = await db.fetchval("select coalesce(sum(entry*left_qty),0) from trades where closed is null and not live")
     return start, start + realized - locked, start + realized
 
 async def open_trade(sym, sl=None, tp1=None, tp2=None, risk=None):
     async with lock:
         if await db.fetchval("select 1 from trades where symbol=$1 and closed is null", sym):
             return
+        if await db.fetchval("select count(*) from trades where closed is null") >= int(float(await cfg("maxopen"))):
+            return await say(f"⚠️ {sym}: وصلت أقصى عدد صفقات مفتوحة")
         p, fee = await price(sym), float(await cfg("fee")) / 100
         if risk:
-            sl, tp1, tp2 = p - risk, p + risk, p + 2 * risk
+            sl, tp1, tp2 = p - risk, p + risk * float(await cfg("tp1r")), p + risk * float(await cfg("tp2r"))
         if not (0 < sl < p < tp1 < tp2):
             raise ValueError("levels")
-        _, cash, equity = await account()
-        size = min(equity * float(await cfg("pct")) / 100, cash / (1 + fee))
-        if size < 1:
-            return await say("⚠️ الرصيد المتاح لا يكفي")
-        qty = size / p
-        await db.execute("insert into trades(symbol,entry,qty,left_qty,sl,tp1,tp2,pnl) values($1,$2,$3,$3,$4,$5,$6,$7)", sym, p, qty, sl, tp1, tp2, -size * fee)
-    await say(f"🟢 شراء وهمي {sym}\nالدخول: {p:g}\nالقيمة: {size:.2f} USDT\nالوقف: {sl:g}\nهدف1: {tp1:g}\nهدف2: {tp2:g}")
+        live = await cfg("live") == "1"
+        if live:
+            if not ex.enabled():
+                return await say("⚠️ الوضع الحقيقي غير مفعّل في Railway")
+            lost = await db.fetchval("select coalesce(sum(pnl),0) from trades where live and (closed is null or closed >= date_trunc('day', now()))")
+            if lost <= -await limit("maxloss", MAX_LOSS):
+                return await say(f"🛑 وصلت حد الخسارة اليومي (اليومي)، لن أشتري")
+            cash = await ex.available(http, "USDT")
+            size = round(min(cash * float(await cfg("pct")) / 100, await limit("maxorder", MAX_ORDER)) - 0.005, 2)
+        else:
+            _, cash, equity = await account()
+            size = min(equity * float(await cfg("pct")) / 100, cash / (1 + fee))
+        if size < (2 if live else 1):
+            return await say(f"⚠️ قيمة الصفقة صغيرة: {size:.2f} USDT")
+        if live:
+            coin, _ = await ex.info(http, sym)
+            before = await ex.available(http, coin)
+            try:
+                await ex.market_order(http, sym, "buy", f"{size:.2f}")
+                qty = await ex.available(http, coin) - before
+                if qty <= 0:
+                    raise ex.Unknown("balance not updated")
+            except ex.Unknown as e:
+                await setcfg("running", "0")
+                return await say(f"🚨 نتيجة شراء {sym} غير مؤكدة، أوقفت البوت. راجع Bitget يدويًا.\n{e}")
+            p, cost = size / qty, 0
+        else:
+            qty, cost = size / p, -size * fee
+        await db.execute("insert into trades(symbol,entry,qty,left_qty,sl,tp1,tp2,pnl,live) values($1,$2,$3,$3,$4,$5,$6,$7,$8)", sym, p, qty, sl, tp1, tp2, cost, live)
+    await note(f"شراء {sym}", f"{'🔴 شراء حقيقي' if live else '🟢 شراء وهمي'} {sym}\nالدخول: {p:g}\nالقيمة: {size:.2f} USDT\nالوقف: {sl:g}\nهدف1: {tp1:g}\nهدف2: {tp2:g}")
 
-async def sell(tid, part, reason, p):
+async def sell(tid, part, reason, p, manual=False):
     async with lock:
         t = await db.fetchrow("select * from trades where id=$1 and closed is null", tid)
         if not t or (part < 1 and t["got1"]):
             return
+        be = await cfg("be") == "1"
+        if part < 1 and not manual and await cfg("half") != "1":
+            await db.execute("update trades set got1=true, sl=case when $2 then entry else sl end where id=$1", tid, be)
+            return
         qty = t["left_qty"] * part
         fee = float(await cfg("fee")) / 100
         pnl = (p - t["entry"]) * qty - p * qty * fee
+        if t["live"]:
+            if part < 1 and qty * p < 2:
+                part, qty = 1, t["left_qty"]
+            try:
+                coin, digits = await ex.info(http, t["symbol"])
+                amount = ex.floor(min(qty, await ex.available(http, coin)), digits)
+                before = await ex.available(http, "USDT")
+                await ex.market_order(http, t["symbol"], "sell", f"{amount:.{digits}f}")
+                got = await ex.available(http, "USDT") - before
+                pnl = got - t["entry"] * qty
+            except Exception as e:
+                if isinstance(e, ex.Unknown):
+                    await setcfg("running", "0")
+                if time.time() - warned.get(tid, 0) > 300:
+                    warned[tid] = time.time()
+                    await say(f"🚨 فشل بيع {t['symbol']}، راجع Bitget: {e}")
+                return
         if part < 1:
-            await db.execute("update trades set left_qty=left_qty-$2, pnl=pnl+$3, got1=true, sl=entry where id=$1", tid, qty, pnl)
+            await db.execute("update trades set left_qty=left_qty-$2, pnl=pnl+$3, got1=true, sl=case when $4 then entry else sl end where id=$1", tid, qty, pnl, be)
         else:
             await db.execute("update trades set left_qty=0, pnl=pnl+$2, closed=now() where id=$1", tid, pnl)
-    await say(f"🔔 {reason} {t['symbol']}\nالسعر: {p:g}\nربح/خسارة البيع: {pnl:+.2f} USDT")
+    await note(f"{reason} {t['symbol']} {pnl:+.2f}", f"🔔 {reason} {t['symbol']}\nالسعر: {p:g}\nربح/خسارة البيع: {pnl:+.2f} USDT")
 
 async def watch():
     while True:
@@ -133,6 +196,8 @@ async def watch():
                 p = await price(t["symbol"])
                 if p <= t["sl"]:
                     await sell(t["id"], 1, "وقف الخسارة", p)
+                elif await cfg("exit") == "signal":
+                    continue
                 elif p >= t["tp2"]:
                     await sell(t["id"], 1, "الهدف الثاني", p)
                 elif p >= t["tp1"] and not t["got1"]:
@@ -163,38 +228,154 @@ async def scan():
             print("scan", type(e).__name__)
         await asyncio.sleep(15)
 
-async def stats():
-    start, cash, equity = await account()
-    rows = await db.fetch("select pnl from trades where closed is not null")
-    wins = [r["pnl"] for r in rows if r["pnl"] > 0]
-    losses = [r["pnl"] for r in rows if r["pnl"] <= 0]
-    n = len(rows)
-    pf = f"{sum(wins) / -sum(losses):.2f}" if sum(losses) < 0 else "-"
-    return (f"📊 الأداء العام\nرأس المال: {start:.2f}\nالرصيد المحقق: {equity:.2f}\nالمتاح: {cash:.2f}\n"
-            f"صافي المحقق: {equity - start:+.2f} ({(equity / start - 1) * 100:+.2f}%)\n"
-            f"الصفقات المغلقة: {n}\nرابحة: {len(wins)} ({len(wins) / n * 100 if n else 0:.1f}%)\n"
-            f"خاسرة: {len(losses)} ({len(losses) / n * 100 if n else 0:.1f}%)\nمعامل الربح: {pf}")
+async def stats(live=False):
+    start = float(await cfg("balance"))
+    fee = float(await cfg("fee")) / 100
+    closed = [r["pnl"] for r in await db.fetch("select pnl from trades where closed is not null and live=$1", live)]
+    opened = await db.fetch("select * from trades where closed is null and live=$1", live)
+    open_pnl = 0.0
+    for t in opened:
+        p = await price(t["symbol"])
+        open_pnl += t["pnl"] + (p - t["entry"]) * t["left_qty"] - p * t["left_qty"] * fee
+    done = sum(closed)
+    total = done + open_pnl
+    wins = [x for x in closed if x > 0]
+    losses = [x for x in closed if x <= 0]
+    n = len(closed)
+    mark = lambda x: "🟢" if x > 0 else "🔴" if x < 0 else "⚪️"
+    text = (f"📊 ملخص حسابك (وهمي)\n\n"
+            f"💰 بدأت بـ: {start:.2f}\n"
+            f"💼 قيمته الآن: {start + total:.2f}\n"
+            f"{mark(total)} النتيجة: {total:+.2f} USDT ({total / start * 100:+.2f}%)\n\n"
+            f"✅ من صفقات مقفولة: {done:+.2f}\n"
+            f"⏳ من صفقات مفتوحة ({len(opened)}): {open_pnl:+.2f}\n\n"
+            f"🏁 المقفولة: {n} (كسبت {len(wins)} | خسرت {len(losses)})")
+    if live:
+        text = (f"🔴 أداء الحساب الحقيقي\n\nالنتيجة: {total:+.2f} USDT\n✅ مقفولة: {done:+.2f}\n"
+                f"⏳ مفتوحة ({len(opened)}): {open_pnl:+.2f}\n🏁 المقفولة: {n} (كسبت {len(wins)} | خسرت {len(losses)})")
+    if n:
+        text += f"\n🎯 نسبة النجاح: {len(wins) / n * 100:.0f}%"
+    if wins:
+        text += f"\n📈 متوسط المكسب: {sum(wins) / len(wins):+.2f}"
+    if losses:
+        text += f"\n📉 متوسط الخسارة: {sum(losses) / len(losses):+.2f}"
+    if n < 30:
+        text += f"\n\nℹ️ {n} صفقات من 30 على الأقل قبل ما تحكم على الاستراتيجية"
+    return text
 
 async def menu():
+    live = await cfg("live") == "1"
     on = await cfg("running") == "1"
-    await say(f"🤖 تداول وهمي (Spot)\nالحالة: {'يعمل ✅' if on else 'متوقف ⏸'}", [
-        [("⏸ إيقاف" if on else "▶️ تشغيل", "toggle")],
-        [("📊 الأداء", "stats"), ("📂 المفتوحة", "open")],
-        [("🧾 السجل", "history"), ("⚙️ الإعدادات", "settings")]])
+    r = await db.fetchrow("""select coalesce(sum(pnl) filter (where closed is not null),0) total,
+        coalesce(sum(pnl) filter (where closed >= date_trunc('day', now())),0) today,
+        count(*) filter (where closed is null) opened from trades where live=$1""", live)
+    money = ""
+    if not live:
+        money = f"\n💵 المتاح: {(await account())[1]:.2f} USDT"
+    await say(f"{'🔴 حقيقي' if live else '🟢 وهمي'} | {'يعمل ✅' if on else 'متوقف ⏸'}{money}\n"
+              f"📅 اليوم: {r['today']:+.2f}\n💼 الإجمالي المقفول: {r['total']:+.2f}\n📂 المفتوحة: {r['opened']}", [
+        [("⏸ إيقاف" if on else "▶️ تشغيل", "toggle"), ("🔄 تحديث", "menu")],
+        [("📌 رصيد مباشر", "card")],
+        [("📒 حركة الرصيد", "ledger"), ("📈 رصيد اليوم", "today")],
+        [("📂 الصفقات", "open"), ("📊 الأداء", "stats")],
+        [("🧾 السجل", "history"), ("🪙 العملات", "coins")],
+        [("⚙️ الإعدادات", "settings"), ("🔴 الحقيقي", "real")]])
 
 async def settings():
+    await say("⚙️ الإعدادات: اختر القسم", [
+        [("💰 المال والمخاطرة", "s:money")],
+        [("🎯 البيع والأهداف", "s:exit")],
+        [("📡 الإشارة", "s:signal")],
+        [("🏠 القائمة", "menu")]])
+
+async def section(name):
     s = {k: await cfg(k) for k in DEFAULTS}
-    await say(f"⚙️ الإعدادات\nالرصيد: {s['balance']}\nنسبة الصفقة: {s['pct']}%\nالعملات: {s['symbols']}\nالفريم: {s['tf']}\nالعمولة: {s['fee']}%\nمصدر الإشارة: {s['source']}", [
-        [("💰 الرصيد", "ask:balance"), ("📐 نسبة الصفقة", "ask:pct")],
-        [("🪙 العملات", "ask:symbols"), ("💸 العمولة", "ask:fee")],
-        [("1m", "tf:1min"), ("3m", "tf:3min"), ("5m", "tf:5min"), ("15m", "tf:15min")],
-        [("🔁 داخلي / ويب هوك", "source")],
-        [("🗑 تصفير الحساب", "reset?"), ("🏠 القائمة", "menu")]])
+    yes = lambda k: "✅" if s[k] == "1" else "❌"
+    back = [("⬅️ رجوع", "settings"), ("🏠 القائمة", "menu")]
+    if name == "money":
+        await say(f"💰 الرصيد الوهمي: {s['balance']}\nنسبة الصفقة: {s['pct']}%\nأقصى صفقات مفتوحة: {s['maxopen']}\n"
+                  f"العمولة: {s['fee']}%\nللحقيقي فقط: أقصى صفقة {s['maxorder']} | خسارة يومية {s['maxloss']}\n(لا تتجاوز حدود Railway)", [
+            [("الرصيد", "ask:balance"), ("النسبة", "ask:pct")],
+            [("عدد الصفقات", "ask:maxopen"), ("العمولة", "ask:fee")],
+            [("أقصى صفقة", "ask:maxorder"), ("خسارة يومية", "ask:maxloss")],
+            [("🗑 تصفير الوهمي", "reset?")], back])
+    elif name == "exit":
+        who = {"both": "الإشارة والبوت", "signal": "الإشارة (مع وقف حماية)", "bot": "البوت فقط"}[s["exit"]]
+        await say(f"🎯 من يبيع: {who}\nهدف 1: {s['tp1r']}R | هدف 2: {s['tp2r']}R\nبيع النصف: {yes('half')}\nنقل الوقف للدخول: {yes('be')}\n(الأهداف تطبق على الصفقات الجديدة)", [
+            [("🔁 من يبيع", "who")],
+            [("هدف 1", "ask:tp1r"), ("هدف 2", "ask:tp2r")],
+            [(f"بيع النصف {yes('half')}", "t:half"), (f"نقل الوقف {yes('be')}", "t:be")], back])
+    else:
+        await say(f"📡 المصدر: {s['source']}\nالفريم: {s['tf']}\nعملات الوضع الداخلي: {s['symbols']}", [
+            [("🔁 داخلي / ويب هوك", "source")],
+            [("1m", "tf:1min"), ("3m", "tf:3min"), ("5m", "tf:5min"), ("15m", "tf:15min")],
+            [("العملات", "ask:symbols")], back])
+
+async def coins():
+    rows = await db.fetch("select symbol, sum(pnl) x, count(*) n from trades where closed is not null and live=$1 group by symbol order by x desc limit 20", await cfg("live") == "1")
+    await say("🪙 الأداء لكل عملة\n" + ("\n".join(f"{'🟢' if r['x'] > 0 else '🔴'} {r['symbol']}: {r['x']:+.2f} ({r['n']})" for r in rows) or "لا توجد صفقات مقفولة"))
+
+async def daily():
+    while True:
+        try:
+            today = time.strftime("%Y-%m-%d", time.gmtime())
+            last = await cfg("report_day")
+            if last != today:
+                if last:
+                    live = await cfg("live") == "1"
+                    r = await db.fetchrow("""select coalesce(sum(pnl),0) x, count(*) n, count(*) filter (where pnl>0) w from trades
+                        where live=$1 and closed >= date_trunc('day', now()) - interval '1 day' and closed < date_trunc('day', now())""", live)
+                    await say(f"🗓 تقرير أمس ({'حقيقي' if live else 'وهمي'})\nالنتيجة: {r['x']:+.2f}\nالصفقات: {r['n']} | الرابحة: {r['w']}")
+                await setcfg("report_day", today)
+        except Exception as e:
+            print("daily", type(e).__name__)
+        await asyncio.sleep(60)
 
 async def button(d):
     global waiting
     waiting = None
-    if d == "toggle":
+    me = sys.modules[__name__]
+    if d == "card":
+        r = await tg("sendMessage", chat_id=CHAT, text=await balance.card(me))
+        mid = r["result"]["message_id"]
+        await setcfg("card", mid)
+        await tg("unpinAllChatMessages", chat_id=CHAT)
+        await tg("pinChatMessage", chat_id=CHAT, message_id=mid, disable_notification=True)
+    elif d == "cardoff":
+        await setcfg("card", "")
+        await tg("unpinAllChatMessages", chat_id=CHAT)
+        await say("تم إيقاف التحديث المباشر")
+    elif d == "ledger":
+        await say(await balance.ledger(me))
+    elif d == "today":
+        await say(await balance.today(me))
+    elif d == "real":
+        if not ex.enabled():
+            return await say("غير مفعّل. أضف في Railway: LIVE_ENABLED=yes ومفاتيح Bitget الثلاثة")
+        try:
+            usdt = f"{await ex.available(http, 'USDT'):.2f} USDT"
+        except Exception as e:
+            usdt = f"خطأ اتصال: {e}"
+        on = await cfg("live") == "1"
+        await say(f"🔴 قسم الحقيقي\nالوضع: {'حقيقي' if on else 'وهمي'}\nالمتاح: {usdt}\nأقصى صفقة: {MAX_ORDER:g}\nأقصى خسارة يومية: {MAX_LOSS:g}", [
+            [("الرجوع للوهمي", "paper") if on else ("تشغيل الحقيقي", "live?")],
+            [("📊 أداء الحقيقي", "livestats"), ("🚨 بيع الكل وإيقاف", "panic")],
+            [("🏠 القائمة", "menu")]])
+    elif d == "live?":
+        await say(f"⚠️ سيشتري بفلوس حقيقية، حتى {MAX_ORDER:g} USDT للصفقة. متأكد؟", [[("نعم، حقيقي", "live!"), ("إلغاء", "menu")]])
+    elif d in ("live!", "paper"):
+        await setcfg("live", "1" if d == "live!" and ex.enabled() else "0")
+        await setcfg("running", "0")
+        await say("تم تغيير الوضع. اضغط ▶️ تشغيل من القائمة")
+    elif d == "livestats":
+        await say(await stats(True))
+    elif d == "panic":
+        await setcfg("running", "0")
+        for t in await db.fetch("select * from trades where live and closed is null"):
+            warned.pop(t["id"], None)
+            await sell(t["id"], 1, "بيع طارئ", await price(t["symbol"]))
+        await say("البوت متوقف. تأكد من رصيدك في Bitget")
+    elif d == "toggle":
         await setcfg("running", "0" if await cfg("running") == "1" else "1")
         await menu()
     elif d == "stats":
@@ -203,7 +384,8 @@ async def button(d):
         rows = await db.fetch("select * from trades where closed is null")
         for t in rows:
             p = await price(t["symbol"])
-            await say(f"{t['symbol']}\nدخول {t['entry']:g} | الآن {p:g} ({(p / t['entry'] - 1) * 100:+.2f}%)\nوقف {t['sl']:g} | هدف {t['tp2']:g}", [[("❌ إغلاق", f"close:{t['id']}"), ("🏠 القائمة", "menu")]])
+            await say(f"{t['symbol']}\nدخول {t['entry']:g} | الآن {p:g} ({(p / t['entry'] - 1) * 100:+.2f}%)\nوقف {t['sl']:g} | هدف {t['tp2']:g}", [[("✂️ بيع النصف", f"half:{t['id']}"), ("❌ بيع الكل", f"close:{t['id']}")],
+                [("🛡 الوقف للدخول", f"safe:{t['id']}"), ("🏠 القائمة", "menu")]])
         if not rows:
             await say("لا توجد صفقات مفتوحة")
     elif d == "history":
@@ -211,20 +393,45 @@ async def button(d):
         await say("\n".join(f"{'✅' if t['pnl'] > 0 else '❌'} {t['symbol']} {t['pnl']:+.2f}" for t in rows) or "السجل فارغ")
     elif d == "settings":
         await settings()
+    elif d.startswith("s:"):
+        await section(d[2:])
+    elif d == "coins":
+        await coins()
+    elif d.startswith("t:"):
+        await setcfg(d[2:], "0" if await cfg(d[2:]) == "1" else "1")
+        await section("exit")
+    elif d == "who":
+        order = ["both", "signal", "bot"]
+        await setcfg("exit", order[(order.index(await cfg("exit")) + 1) % 3])
+        await section("exit")
+    elif d.startswith(("half:", "safe:")):
+        t = await db.fetchrow("select * from trades where id=$1 and closed is null", int(d[5:]))
+        if not t:
+            return await say("الصفقة مقفولة")
+        p = await price(t["symbol"])
+        if d.startswith("half:"):
+            if t["got1"]:
+                return await say("تم الهدف الأول بالفعل، استخدم بيع الكل")
+            await sell(t["id"], 0.5, "بيع يدوي للنصف", p, manual=True)
+        elif p <= t["entry"]:
+            await say("السعر تحت الدخول، لا يمكن نقل الوقف الآن")
+        else:
+            await db.execute("update trades set sl=entry where id=$1", t["id"])
+            await say(f"🛡 تم نقل وقف {t['symbol']} لسعر الدخول")
     elif d.startswith("ask:"):
         waiting = d[4:]
-        hint = {"balance": "الرصيد الوهمي (سيمسح كل الصفقات)", "pct": "نسبة الصفقة من 1 إلى 100", "symbols": "العملات مثل BTCUSDT,SOLUSDT", "fee": "العمولة % مثل 0.1"}
+        hint = {"balance": "الرصيد الوهمي (سيمسح كل الصفقات)", "pct": "نسبة الصفقة من 1 إلى 100", "symbols": "العملات مثل BTCUSDT,SOLUSDT", "fee": "العمولة % مثل 0.1", "maxorder": "أقصى صفقة حقيقية بالـ USDT", "maxloss": "أقصى خسارة يومية بالـ USDT", "maxopen": "أقصى عدد صفقات من 1 إلى 20", "tp1r": "الهدف الأول بالـ R مثل 1", "tp2r": "الهدف الثاني بالـ R مثل 2"}
         await say("اكتب " + hint[waiting])
     elif d.startswith("tf:"):
         await setcfg("tf", d[3:])
-        await settings()
+        await section("signal")
     elif d == "source":
         await setcfg("source", "webhook" if await cfg("source") == "internal" else "internal")
-        await settings()
+        await section("signal")
     elif d == "reset?":
         await say("متأكد؟ سيتم مسح كل الصفقات", [[("نعم، امسح", "reset"), ("إلغاء", "menu")]])
     elif d == "reset":
-        await db.execute("delete from trades")
+        await db.execute("delete from trades where not live; delete from balance_log where not live")
         await say("تم تصفير الحساب")
     elif d.startswith("close:"):
         t = await db.fetchrow("select * from trades where id=$1 and closed is null", int(d[6:]))
@@ -245,13 +452,13 @@ async def text_input(text):
                 await price(s)
         else:
             val = float(text)
-            low, high = {"balance": (10, 1e9), "pct": (1, 100), "fee": (0, 5)}[k]
+            low, high = {"balance": (10, 1e9), "pct": (1, 100), "fee": (0, 5), "maxorder": (2, 100000), "maxloss": (1, 100000), "maxopen": (1, 20), "tp1r": (0.3, 5), "tp2r": (0.5, 10)}[k]
             if not low <= val <= high:
                 raise ValueError
     except Exception:
         return await say("قيمة غير صحيحة، حاول مرة أخرى")
     if k == "balance":
-        await db.execute("delete from trades")
+        await db.execute("delete from trades where not live; delete from balance_log where not live")
     await setcfg(k, val)
     waiting = None
     await settings()
@@ -318,11 +525,11 @@ async def hook(req):
                 await open_trade(sym, float(d["sl"]), float(d["tp1"]), float(d["tp2"]))
             else:
                 await open_trade(sym, risk=await chart_risk(sym))
-        elif action in ("half", "sell"):
+        elif action in ("half", "sell") and await cfg("exit") != "bot":
             t = await db.fetchrow("select id from trades where symbol=$1 and closed is null", sym)
             if t:
                 await sell(t["id"], 0.5 if action == "half" else 1, "إشارة المؤشر", await price(sym))
-        else:
+        elif action not in ("half", "sell"):
             raise ValueError("unknown action")
     except Exception as e:
         print("hook error:", type(e).__name__, e)
@@ -355,7 +562,9 @@ async def main():
     db = await connect_db()
     await db.execute("""create table if not exists settings(k text primary key, v text);
         create table if not exists trades(id serial primary key, symbol text, entry float8, qty float8, left_qty float8,
-        sl float8, tp1 float8, tp2 float8, got1 bool default false, pnl float8, opened timestamptz default now(), closed timestamptz)""")
+        sl float8, tp1 float8, tp2 float8, got1 bool default false, pnl float8, opened timestamptz default now(), closed timestamptz);
+        alter table trades add column if not exists live bool default false;
+        create table if not exists balance_log(id serial primary key, ts timestamptz default now(), live bool, equity float8, cash float8, reason text)""")
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45))
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="ok"))
@@ -363,6 +572,6 @@ async def main():
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080"))).start()
-    await asyncio.gather(telegram(), watch(), scan())
+    await asyncio.gather(telegram(), watch(), scan(), daily(), balance.loop(sys.modules[__name__]))
 
 asyncio.run(main())
