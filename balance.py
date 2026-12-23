@@ -1,7 +1,7 @@
 """Live balance: snapshot, ledger, pinned card and today's curve."""
-import os, time
+import time
 
-TZ = float(os.getenv("TZ_OFFSET", "2")) * 3600
+TZ = 2 * 3600  # set from the bot settings
 
 def clock(ts, sec=False):
     return time.strftime("%H:%M:%S" if sec else "%H:%M", time.gmtime(ts + TZ))

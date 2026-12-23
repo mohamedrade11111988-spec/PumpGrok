@@ -5,7 +5,7 @@ HOST = "https://api.bitget.com"
 KEYS = ("BITGET_API_KEY", "BITGET_API_SECRET", "BITGET_PASSPHRASE")
 
 def enabled():
-    return os.getenv("LIVE_ENABLED", "").lower() == "yes" and all(os.getenv(k) for k in KEYS)
+    return all(os.getenv(k) for k in KEYS)
 
 async def call(http, method, path, body=None):
     raw = json.dumps(body) if body else ""

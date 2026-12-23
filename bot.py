@@ -1,4 +1,4 @@
-import asyncio, json, os, time
+import asyncio, json, os, secrets, time
 import aiohttp, asyncpg
 from aiohttp import web
 import exchange as ex
@@ -6,11 +6,8 @@ import balance, sys
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT = os.environ["TELEGRAM_CHAT_ID"]
-SECRET = os.environ["WEBHOOK_SECRET"]
 BITGET = "https://api.bitget.com/api/v2/spot/market/"
-DEFAULTS = dict(balance="1000", pct="10", symbols="BTCUSDT,ETHUSDT", tf="5min", fee="0.1", running="0", source="internal", live="0", maxorder="10", maxloss="5", maxopen="5", tp1r="1", tp2r="2", half="1", be="1", exit="both", report_day="", card="")
-MAX_ORDER = float(os.getenv("MAX_ORDER_USDT", "10"))
-MAX_LOSS = float(os.getenv("MAX_DAILY_LOSS", "5"))
+DEFAULTS = dict(balance="1000", pct="10", symbols="BTCUSDT,ETHUSDT", tf="5min", fee="0.1", running="0", source="internal", live="0", maxorder="10", maxloss="5", maxopen="5", tp1r="1", tp2r="2", half="1", be="1", exit="both", report_day="", card="", tz="2", secret="")
 warned = {}
 db = http = None
 lock = asyncio.Lock()
@@ -94,9 +91,19 @@ def signal(c):
     if cl[-1] > o[-1] and cl[-1] > h[-2] and (pull or div) and score >= 3 and rsi[-1] < 72:
         return min(max(cl[-1] - (min(l[-5:]) - 0.2 * atr), 0.8 * atr), 2.5 * atr)
 
-async def limit(key, env):
-    """The bot setting, never above the Railway ceiling."""
-    return min(float(await cfg(key)), env)
+async def secret():
+    """Set from the bot; falls back to the old Railway value, else generated once."""
+    v = await cfg("secret") or os.getenv("WEBHOOK_SECRET", "")
+    if not v:
+        v = secrets.token_hex(16)
+        await setcfg("secret", v)
+    return v
+
+async def webhook_info():
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "YOUR-DOMAIN")
+    await say(f"🔗 رابط الويب هوك (سري، لا ترسله لأحد):\nhttps://{domain}/webhook/{await secret()}\n\n"
+              'رسالة التنبيه:\n{"symbol":"{{ticker}}","message":"{{message}}"}',
+              [[("♻️ تغيير كلمة السر", "newsecret?")], [("🏠 القائمة", "menu")]])
 
 async def note(reason, text):
     """Trade message plus the balance after it."""
@@ -126,12 +133,12 @@ async def open_trade(sym, sl=None, tp1=None, tp2=None, risk=None):
         live = await cfg("live") == "1"
         if live:
             if not ex.enabled():
-                return await say("⚠️ الوضع الحقيقي غير مفعّل في Railway")
+                return await say("⚠️ مفاتيح Bitget غير موجودة في Railway")
             lost = await db.fetchval("select coalesce(sum(pnl),0) from trades where live and (closed is null or closed >= date_trunc('day', now()))")
-            if lost <= -await limit("maxloss", MAX_LOSS):
+            if lost <= -float(await cfg("maxloss")):
                 return await say(f"🛑 وصلت حد الخسارة اليومي (اليومي)، لن أشتري")
             cash = await ex.available(http, "USDT")
-            size = round(min(cash * float(await cfg("pct")) / 100, await limit("maxorder", MAX_ORDER)) - 0.005, 2)
+            size = round(min(cash * float(await cfg("pct")) / 100, float(await cfg("maxorder"))) - 0.005, 2)
         else:
             _, cash, equity = await account()
             size = min(equity * float(await cfg("pct")) / 100, cash / (1 + fee))
@@ -286,6 +293,7 @@ async def settings():
         [("💰 المال والمخاطرة", "s:money")],
         [("🎯 البيع والأهداف", "s:exit")],
         [("📡 الإشارة", "s:signal")],
+        [("🔗 الويب هوك", "webhook"), ("🕒 التوقيت", "ask:tz")],
         [("🏠 القائمة", "menu")]])
 
 async def section(name):
@@ -294,7 +302,7 @@ async def section(name):
     back = [("⬅️ رجوع", "settings"), ("🏠 القائمة", "menu")]
     if name == "money":
         await say(f"💰 الرصيد الوهمي: {s['balance']}\nنسبة الصفقة: {s['pct']}%\nأقصى صفقات مفتوحة: {s['maxopen']}\n"
-                  f"العمولة: {s['fee']}%\nللحقيقي فقط: أقصى صفقة {s['maxorder']} | خسارة يومية {s['maxloss']}\n(لا تتجاوز حدود Railway)", [
+                  f"العمولة: {s['fee']}%\nللحقيقي فقط: أقصى صفقة {s['maxorder']} | خسارة يومية {s['maxloss']}", [
             [("الرصيد", "ask:balance"), ("النسبة", "ask:pct")],
             [("عدد الصفقات", "ask:maxopen"), ("العمولة", "ask:fee")],
             [("أقصى صفقة", "ask:maxorder"), ("خسارة يومية", "ask:maxloss")],
@@ -341,6 +349,13 @@ async def button(d):
         await setcfg("card", mid)
         await tg("unpinAllChatMessages", chat_id=CHAT)
         await tg("pinChatMessage", chat_id=CHAT, message_id=mid, disable_notification=True)
+    elif d == "webhook":
+        await webhook_info()
+    elif d == "newsecret?":
+        await say("الرابط القديم سيتوقف ويجب تحديث كل تنبيهاتك. متأكد؟", [[("نعم، غيّر", "newsecret"), ("إلغاء", "menu")]])
+    elif d == "newsecret":
+        await setcfg("secret", secrets.token_hex(16))
+        await webhook_info()
     elif d == "cardoff":
         await setcfg("card", "")
         await tg("unpinAllChatMessages", chat_id=CHAT)
@@ -351,18 +366,19 @@ async def button(d):
         await say(await balance.today(me))
     elif d == "real":
         if not ex.enabled():
-            return await say("غير مفعّل. أضف في Railway: LIVE_ENABLED=yes ومفاتيح Bitget الثلاثة")
+            return await say("أضف في Railway مفاتيح Bitget الثلاثة فقط: BITGET_API_KEY و BITGET_API_SECRET و BITGET_PASSPHRASE")
         try:
             usdt = f"{await ex.available(http, 'USDT'):.2f} USDT"
         except Exception as e:
             usdt = f"خطأ اتصال: {e}"
         on = await cfg("live") == "1"
-        await say(f"🔴 قسم الحقيقي\nالوضع: {'حقيقي' if on else 'وهمي'}\nالمتاح: {usdt}\nأقصى صفقة: {MAX_ORDER:g}\nأقصى خسارة يومية: {MAX_LOSS:g}", [
+        await say(f"🔴 قسم الحقيقي\nالوضع: {'حقيقي' if on else 'وهمي'}\nالمتاح: {usdt}\nأقصى صفقة: {await cfg('maxorder')}\nأقصى خسارة يومية: {await cfg('maxloss')}", [
             [("الرجوع للوهمي", "paper") if on else ("تشغيل الحقيقي", "live?")],
+            [("أقصى صفقة", "ask:maxorder"), ("خسارة يومية", "ask:maxloss")],
             [("📊 أداء الحقيقي", "livestats"), ("🚨 بيع الكل وإيقاف", "panic")],
             [("🏠 القائمة", "menu")]])
     elif d == "live?":
-        await say(f"⚠️ سيشتري بفلوس حقيقية، حتى {MAX_ORDER:g} USDT للصفقة. متأكد؟", [[("نعم، حقيقي", "live!"), ("إلغاء", "menu")]])
+        await say(f"⚠️ سيشتري بفلوس حقيقية، حتى {await cfg('maxorder')} USDT للصفقة. متأكد؟", [[("نعم، حقيقي", "live!"), ("إلغاء", "menu")]])
     elif d in ("live!", "paper"):
         await setcfg("live", "1" if d == "live!" and ex.enabled() else "0")
         await setcfg("running", "0")
@@ -420,7 +436,7 @@ async def button(d):
             await say(f"🛡 تم نقل وقف {t['symbol']} لسعر الدخول")
     elif d.startswith("ask:"):
         waiting = d[4:]
-        hint = {"balance": "الرصيد الوهمي (سيمسح كل الصفقات)", "pct": "نسبة الصفقة من 1 إلى 100", "symbols": "العملات مثل BTCUSDT,SOLUSDT", "fee": "العمولة % مثل 0.1", "maxorder": "أقصى صفقة حقيقية بالـ USDT", "maxloss": "أقصى خسارة يومية بالـ USDT", "maxopen": "أقصى عدد صفقات من 1 إلى 20", "tp1r": "الهدف الأول بالـ R مثل 1", "tp2r": "الهدف الثاني بالـ R مثل 2"}
+        hint = {"balance": "الرصيد الوهمي (سيمسح كل الصفقات)", "pct": "نسبة الصفقة من 1 إلى 100", "symbols": "العملات مثل BTCUSDT,SOLUSDT", "fee": "العمولة % مثل 0.1", "maxorder": "أقصى صفقة حقيقية بالـ USDT", "maxloss": "أقصى خسارة يومية بالـ USDT", "maxopen": "أقصى عدد صفقات من 1 إلى 20", "tp1r": "الهدف الأول بالـ R مثل 1", "tp2r": "الهدف الثاني بالـ R مثل 2", "tz": "فرق التوقيت عن UTC مثل 2 أو 3"}
         await say("اكتب " + hint[waiting])
     elif d.startswith("tf:"):
         await setcfg("tf", d[3:])
@@ -452,7 +468,7 @@ async def text_input(text):
                 await price(s)
         else:
             val = float(text)
-            low, high = {"balance": (10, 1e9), "pct": (1, 100), "fee": (0, 5), "maxorder": (2, 100000), "maxloss": (1, 100000), "maxopen": (1, 20), "tp1r": (0.3, 5), "tp2r": (0.5, 10)}[k]
+            low, high = {"balance": (10, 1e9), "pct": (1, 100), "fee": (0, 5), "maxorder": (2, 100000), "maxloss": (1, 100000), "maxopen": (1, 20), "tp1r": (0.3, 5), "tp2r": (0.5, 10), "tz": (-12, 14)}[k]
             if not low <= val <= high:
                 raise ValueError
     except Exception:
@@ -460,6 +476,8 @@ async def text_input(text):
     if k == "balance":
         await db.execute("delete from trades where not live; delete from balance_log where not live")
     await setcfg(k, val)
+    if k == "tz":
+        balance.TZ = val * 3600
     waiting = None
     await settings()
 
@@ -509,7 +527,7 @@ def classify(d):
     return str(d.get("action", "")).lower()
 
 async def hook(req):
-    if req.match_info["secret"] != SECRET:
+    if req.match_info["secret"] != await secret():
         print("hook: wrong secret")
         return web.Response(status=403)
     try:
@@ -566,6 +584,7 @@ async def main():
         alter table trades add column if not exists live bool default false;
         create table if not exists balance_log(id serial primary key, ts timestamptz default now(), live bool, equity float8, cash float8, reason text)""")
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45))
+    balance.TZ = float(await cfg("tz")) * 3600
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="ok"))
     app.router.add_post("/webhook/{secret}", hook)
