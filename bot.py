@@ -2,7 +2,7 @@ import asyncio, json, os, re, secrets, time
 import aiohttp, asyncpg
 from aiohttp import web
 import exchange as ex
-import balance, live as panel, sys
+import balance, grid, live as panel, sys
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT = os.environ["TELEGRAM_CHAT_ID"]
@@ -286,6 +286,7 @@ async def menu():
         [("📒 حركة الرصيد", "ledger"), ("📈 رصيد اليوم", "today")],
         [("📂 الصفقات", "open"), ("📊 الأداء", "stats")],
         [("🧾 السجل", "history"), ("🪙 العملات", "coins")],
+        [("🕸 الشبكة", "g:list")],
         [("⚙️ الإعدادات", "settings"), ("🔴 الحقيقي", "real")]])
 
 async def settings():
@@ -366,6 +367,8 @@ async def button(d):
         await say(await balance.today(me))
     elif d == "real":
         await panel.panel(me)
+    elif d.startswith("g:"):
+        await grid.button(me, d)
     elif d.startswith("r:"):
         try:
             await panel.button(me, d)
@@ -453,6 +456,8 @@ async def button(d):
 async def text_input(text):
     global waiting
     k = waiting
+    if k == "g:new":
+        return await grid.create(sys.modules[__name__], text)
     if k and k.startswith("r:"):
         return await panel.text(sys.modules[__name__], text)
     if not k:
@@ -569,6 +574,8 @@ async def handle(body):
             found = re.search(r"[A-Z0-9:/]+USDT", body)
             d = {"symbol": found.group(0) if found else "", "message": body}
         sym = await bitget_symbol(d.get("symbol", ""))
+        if "شبكة" in str(d.get("message", "")):
+            return await grid.signal(sys.modules[__name__], sym)
         action = classify(d)
         print("hook:", sym, action)
         if await cfg("running") != "1" or await cfg("source") != "webhook":
@@ -620,6 +627,7 @@ async def main():
         sl float8, tp1 float8, tp2 float8, got1 bool default false, pnl float8, opened timestamptz default now(), closed timestamptz);
         alter table trades add column if not exists live bool default false;
         create table if not exists balance_log(id serial primary key, ts timestamptz default now(), live bool, equity float8, cash float8, reason text)""")
+    await grid.init(sys.modules[__name__])
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45))
     balance.TZ = float(await cfg("tz")) * 3600
     app = web.Application()
@@ -628,6 +636,6 @@ async def main():
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080"))).start()
-    await asyncio.gather(telegram(), watch(), scan(), daily(), balance.loop(sys.modules[__name__]))
+    await asyncio.gather(telegram(), watch(), scan(), daily(), balance.loop(sys.modules[__name__]), grid.loop(sys.modules[__name__]))
 
 asyncio.run(main())
