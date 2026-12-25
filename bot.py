@@ -549,12 +549,20 @@ async def bitget_symbol(raw):
             return sym
     raise ValueError(f"العملة {raw} غير موجودة في Bitget Spot")
 
+jobs = set()
+
 async def hook(req):
+    """Answers at once (chart sites time out quickly), then trades in the background."""
     if req.match_info["secret"] != await secret():
         print("hook: wrong secret")
         return web.Response(status=403)
+    task = asyncio.create_task(handle(await req.text()))
+    jobs.add(task)
+    task.add_done_callback(jobs.discard)
+    return web.json_response({"ok": True})
+
+async def handle(body):
     try:
-        body = await req.text()
         try:
             d = json.loads(body)
         except ValueError:
