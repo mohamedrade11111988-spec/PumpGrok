@@ -127,6 +127,13 @@ async def live_usdt_available():
             return float(item.get("available", 0))
     return 0.0
 
+async def live_coin_available(coin):
+    data = await bitget_private("GET", "/api/v2/spot/account/assets", {"coin": coin})
+    for item in ([data] if isinstance(data, dict) else data or []):
+        if item.get("coin", "").upper() == coin:
+            return float(item.get("available", 0))
+    return 0.0
+
 async def live_order(symbol, side, amount):
     # Bitget market BUY size is quote currency; market SELL size is base currency.
     async with http.get(BITGET_API + f"/api/v2/spot/public/symbols?symbol={symbol}") as response:
@@ -215,6 +222,7 @@ async def sell(tid, part, reason, p):
         qty = float(t["left_qty"]) * part
         fee = float(await cfg("fee")) / 100
         if t["mode"] == "live":
+            qty = min(qty, await live_coin_available(t["symbol"].removesuffix("USDT")))
             fill = await live_order(t["symbol"], "sell", qty)
             sold_qty, exit_price = fill["qty"], fill["price"] or (fill["quote"] / fill["qty"])
             if sold_qty <= 0:
@@ -224,7 +232,7 @@ async def sell(tid, part, reason, p):
             remaining = max(0.0, float(t["left_qty"]) - sold_qty)
             if part < 1:
                 await db.execute("update trades set left_qty=$2, pnl=pnl+$3, got1=true, sl=entry where id=$1", tid, remaining, pnl)
-            elif remaining > max(1e-12, float(t["left_qty"]) * 0.001):
+            elif sold_qty < qty * 0.999:
                 await db.execute("update trades set left_qty=$2, pnl=pnl+$3 where id=$1", tid, remaining, pnl)
             else:
                 await db.execute("update trades set left_qty=0, pnl=pnl+$2, closed=now() where id=$1", tid, pnl)
@@ -241,16 +249,23 @@ async def sell(tid, part, reason, p):
     await say(f"🔔 {reason} {t['symbol']} ({'حقيقي' if t['mode'] == 'live' else 'وهمي'})\nالسعر: {p:g}\nالكمية المباعة: {sold_qty:.8g}\nربح/خسارة تقديري: {pnl:+.2f} USDT{order_note}")
 
 async def watch():
+    warned = {}
     while True:
         try:
             for t in await db.fetch("select * from trades where closed is null"):
-                p = await price(t["symbol"])
-                if p <= t["sl"]:
-                    await sell(t["id"], 1, "وقف الخسارة", p)
-                elif p >= t["tp2"]:
-                    await sell(t["id"], 1, "الهدف الثاني", p)
-                elif p >= t["tp1"] and not t["got1"]:
-                    await sell(t["id"], 0.5, "الهدف الأول", p)
+                try:
+                    p = await price(t["symbol"])
+                    if p <= t["sl"]:
+                        await sell(t["id"], 1, "وقف الخسارة", p)
+                    elif p >= t["tp2"]:
+                        await sell(t["id"], 1, "الهدف الثاني", p)
+                    elif p >= t["tp1"] and not t["got1"]:
+                        await sell(t["id"], 0.5, "الهدف الأول", p)
+                except Exception as e:
+                    print("watch", t["symbol"], type(e).__name__, e)
+                    if time.time() - warned.get(t["id"], 0) > 300:
+                        warned[t["id"]] = time.time()
+                        await say(f"🚨 فشل متابعة أو بيع {t['symbol']}: {str(e)[:200]}\nراجع Bitget الآن")
         except Exception as e:
             print("watch", type(e).__name__)
         await asyncio.sleep(5)
@@ -416,24 +431,51 @@ async def telegram():
             print("telegram", type(e).__name__)
             await asyncio.sleep(5)
 
+def parse_message(raw):
+    """Accepts JSON, or plain text such as: BUY BTCUSDT price=1 sl=0.9"""
+    raw = raw.strip()
+    if raw.startswith("{"):
+        return json.loads(raw)
+    parts = raw.split()
+    d = dict(p.split("=", 1) for p in parts if "=" in p)
+    words = [p for p in parts if "=" not in p]
+    if words:
+        d.setdefault("action", words[0])
+    if len(words) > 1:
+        d.setdefault("symbol", words[1])
+    return d
+
 async def hook(req):
     if req.match_info["secret"] != SECRET:
         return web.Response(status=403)
     try:
-        d = await req.json()
-        sym = str(d.get("symbol") or d.get("ticker") or d.get("pair") or d.get("market") or "").upper().replace("/", "").strip()
+        d = parse_message(await req.text())
+        sym = str(d.get("symbol") or d.get("ticker") or d.get("pair") or d.get("market") or "").upper().split(":")[-1].replace("/", "").removesuffix(".P").strip()
         action = str(d.get("action") or d.get("side") or "").lower().strip()
         if not sym:
             raise ValueError("missing symbol (symbol/ticker/pair/market)")
         if await cfg("running") != "1" or await cfg("source") != "webhook":
             return web.json_response({"ok": False, "error": "disabled"}, status=409)
         if action in ("buy", "long", "entry", "enter"):
-            sl, tp1, tp2 = (float(d[k]) for k in ("sl", "tp1", "tp2"))
-            await open_trade(sym, sl, tp1, tp2)
-        elif action in ("sell", "exit", "close", "stop", "stop_loss"):
+            if d.get("tp1") and d.get("tp2") and d.get("sl"):
+                await open_trade(sym, float(d["sl"]), float(d["tp1"]), float(d["tp2"]))
+            else:
+                p = await price(sym)
+                risk = p - float(d["sl"]) if d.get("sl") else p * float(os.getenv("WEBHOOK_RISK_PCT", "1")) / 100
+                if risk <= 0:
+                    raise ValueError("sl must be below the current price")
+                await open_trade(sym, risk=risk)
+        elif action in ("sell", "exit", "close", "stop", "stop_loss", "time_exit", "target"):
             t = await db.fetchrow("select id from trades where symbol=$1 and closed is null", sym)
             if t:
                 await sell(t["id"], 1, "إشارة خروج", await price(sym))
+        elif action == "move_sl":
+            new_sl = float(d["sl"])
+            async with lock:
+                t = await db.fetchrow("select id, sl from trades where symbol=$1 and closed is null", sym)
+                if t and t["sl"] < new_sl < await price(sym):
+                    await db.execute("update trades set sl=$2 where id=$1", t["id"], new_sl)
+                    await say(f"🔒 تحريك الوقف {sym}: {new_sl:g}")
         elif action == "alert":
             await say(f"🔔 تنبيه Webhook: {sym}\n{str(d.get('message') or d.get('text') or 'تنبيه فقط، لم يتم تنفيذ صفقة')[:500]}")
         elif action in ("tp1", "take_profit_1"):
@@ -448,6 +490,10 @@ async def hook(req):
             raise ValueError(f"unknown action: {action}")
     except Exception as e:
         print("webhook error:", type(e).__name__, str(e))
+        try:
+            await say(f"⚠️ وصلت إشارة ولم تنفذ\nالسبب: {type(e).__name__}: {str(e)[:200]}")
+        except Exception:
+            pass
         return web.json_response({"ok": False, "error": str(e)}, status=400)
     return web.json_response({"ok": True})
 
