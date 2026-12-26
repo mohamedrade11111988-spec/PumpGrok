@@ -432,12 +432,31 @@ async def telegram():
             await asyncio.sleep(5)
 
 def parse_message(raw):
-    """Accepts JSON, or plain text such as: BUY BTCUSDT price=1 sl=0.9"""
-    raw = raw.strip()
+    """Accepts JSON, or plain text such as: BUY BTCUSDT price=1 sl=0.9.
+    Tolerates extra text after a JSON object (common with Charting.com pings / mixed messages).
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
     if raw.startswith("{"):
-        return json.loads(raw)
+        # Try full parse first
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            # Extract the first complete JSON object and ignore trailing junk
+            decoder = json.JSONDecoder()
+            try:
+                obj, end = decoder.raw_decode(raw)
+                return obj if isinstance(obj, dict) else {}
+            except json.JSONDecodeError:
+                pass  # fall through to plain-text parsing
+    # Plain text: BUY BTCUSDT sl=123.45  or  action=buy symbol=BTCUSDT
     parts = raw.split()
-    d = dict(p.split("=", 1) for p in parts if "=" in p)
+    d = {}
+    for p in parts:
+        if "=" in p:
+            k, v = p.split("=", 1)
+            d[k.strip().lower()] = v.strip()
     words = [p for p in parts if "=" not in p]
     if words:
         d.setdefault("action", words[0])
@@ -486,6 +505,10 @@ async def hook(req):
             t = await db.fetchrow("select id from trades where symbol=$1 and closed is null", sym)
             if t:
                 await sell(t["id"], 1, "الهدف الثاني", await price(sym))
+        elif not action:
+            # No action → treat as pure notification (common with Charting Ping / incomplete payloads)
+            msg = str(d.get("message") or d.get("text") or json.dumps(d, ensure_ascii=False)[:400])
+            await say(f"🔔 تنبيه Webhook: {sym}\n{msg}")
         else:
             raise ValueError(f"unknown action: {action}")
     except Exception as e:
