@@ -469,10 +469,15 @@ async def hook(req):
         return web.Response(status=403)
     try:
         d = parse_message(await req.text())
-        sym = str(d.get("symbol") or d.get("ticker") or d.get("pair") or d.get("market") or "").upper().split(":")[-1].replace("/", "").removesuffix(".P").strip()
+        sym_raw = str(d.get("symbol") or d.get("ticker") or d.get("pair") or d.get("market") or "")
+        sym = sym_raw.upper().split(":")[-1].replace("/", "").removesuffix(".P").strip()
         action = str(d.get("action") or d.get("side") or "").lower().strip()
         if not sym:
             raise ValueError("missing symbol (symbol/ticker/pair/market)")
+        # Charting.com Ping sends placeholders unreplaced (e.g. {{ticker}}). Treat as successful test.
+        if "{{" in sym_raw or "{{" in sym:
+            await say(f"✅ اختبار Webhook ناجح\nالإجراء: {action or '—'}\nالرمز (placeholder): {sym_raw}")
+            return web.json_response({"ok": True, "test": True})
         if await cfg("running") != "1" or await cfg("source") != "webhook":
             return web.json_response({"ok": False, "error": "disabled"}, status=409)
         if action in ("buy", "long", "entry", "enter"):
