@@ -1,4 +1,6 @@
-import asyncio, os, time
+import asyncio, os, time, json, hmac, hashlib, base64, uuid
+from urllib.parse import urlencode
+from decimal import Decimal, ROUND_DOWN
 import aiohttp, asyncpg
 from aiohttp import web
 
@@ -6,7 +8,8 @@ TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT = os.environ["TELEGRAM_CHAT_ID"]
 SECRET = os.environ["WEBHOOK_SECRET"]
 BITGET = "https://api.bitget.com/api/v2/spot/market/"
-DEFAULTS = dict(balance="1000", pct="10", symbols="BTCUSDT,ETHUSDT", tf="5min", fee="0.1", running="0", source="internal")
+BITGET_API = "https://api.bitget.com"
+DEFAULTS = dict(balance="1000", pct="10", symbols="BTCUSDT,ETHUSDT", tf="5min", fee="0.1", running="0", source="internal", mode="paper")
 db = http = None
 lock = asyncio.Lock()
 waiting = None
@@ -89,42 +92,153 @@ def signal(c):
     if cl[-1] > o[-1] and cl[-1] > h[-2] and (pull or div) and score >= 3 and rsi[-1] < 72:
         return min(max(cl[-1] - (min(l[-5:]) - 0.2 * atr), 0.8 * atr), 2.5 * atr)
 
+def bitget_credentials():
+    key = os.getenv("BITGET_API_KEY", "").strip()
+    secret = os.getenv("BITGET_API_SECRET", "").strip()
+    phrase = os.getenv("BITGET_API_PASSPHRASE", "").strip()
+    if not all((key, secret, phrase)):
+        raise RuntimeError("أضف BITGET_API_KEY وBITGET_API_SECRET وBITGET_API_PASSPHRASE في Railway")
+    return key, secret, phrase
+
+async def bitget_private(method, path, params=None, payload=None):
+    key, secret, phrase = bitget_credentials()
+    method = method.upper()
+    query = "?" + urlencode(params) if params else ""
+    request_path = path + query
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) if payload is not None else ""
+    timestamp = str(int(time.time() * 1000))
+    prehash = timestamp + method + request_path + body
+    sign = base64.b64encode(hmac.new(secret.encode(), prehash.encode(), hashlib.sha256).digest()).decode()
+    headers = {"ACCESS-KEY": key, "ACCESS-SIGN": sign, "ACCESS-TIMESTAMP": timestamp,
+               "ACCESS-PASSPHRASE": phrase, "Content-Type": "application/json", "locale": "ar-SA"}
+    async with http.request(method, BITGET_API + request_path, headers=headers,
+                            data=body if body else None) as response:
+        result = await response.json(content_type=None)
+    if result.get("code") != "00000":
+        raise RuntimeError(f"Bitget {result.get('code')}: {result.get('msg', 'API error')}")
+    return result.get("data")
+
+async def live_usdt_available():
+    data = await bitget_private("GET", "/api/v2/spot/account/assets", {"coin": "USDT"})
+    if isinstance(data, dict):
+        data = [data]
+    for item in data or []:
+        if item.get("coin") == "USDT":
+            return float(item.get("available", 0))
+    return 0.0
+
+async def live_order(symbol, side, amount):
+    # Bitget market BUY size is quote currency; market SELL size is base currency.
+    async with http.get(BITGET_API + f"/api/v2/spot/public/symbols?symbol={symbol}") as response:
+        spec_response = await response.json(content_type=None)
+    if spec_response.get("code") != "00000":
+        raise RuntimeError(f"تعذر قراءة مواصفات {symbol}: {spec_response.get('msg')}")
+    specs = spec_response.get("data") or []
+    spec = next((x for x in specs if x.get("symbol") == symbol), None)
+    if not spec or spec.get("status") != "online":
+        raise RuntimeError(f"زوج {symbol} غير متاح للتداول الفوري حاليًا على Bitget")
+    precision_key = "quotePrecision" if side == "buy" else "quantityPrecision"
+    precision = int(spec.get(precision_key, 8))
+    rounded = Decimal(str(amount)).quantize(Decimal("1").scaleb(-precision), rounding=ROUND_DOWN)
+    if rounded <= 0:
+        raise RuntimeError("الكمية أقل من دقة التداول المسموحة")
+    notional = float(rounded) if side == "buy" else float(rounded) * await price(symbol)
+    minimum = float(spec.get("minTradeUSDT", 1) or 1)
+    if notional < minimum:
+        raise RuntimeError(f"قيمة الأمر {notional:.4f} USDT أقل من الحد الأدنى للزوج ({minimum:g} USDT)")
+    payload = {"symbol": symbol, "side": side, "orderType": "market",
+               "size": format(rounded, "f"),
+               "clientOid": uuid.uuid4().hex[:32]}
+    result = await bitget_private("POST", "/api/v2/spot/trade/place-order", payload=payload)
+    order_id = result.get("orderId")
+    if not order_id:
+        raise RuntimeError("Bitget لم يرجع رقم الأمر")
+    # Confirm fills. An ACK is not proof that the order has filled.
+    info = None
+    for _ in range(5):
+        await asyncio.sleep(0.7)
+        rows = await bitget_private("GET", "/api/v2/spot/trade/orderInfo", {"symbol": symbol, "orderId": order_id})
+        info = (rows or [{}])[0] if isinstance(rows, list) else rows
+        if info.get("status") in ("filled", "cancelled"):
+            break
+    if not info or float(info.get("baseVolume", 0) or 0) <= 0:
+        raise RuntimeError(f"الأمر {order_id} لم يتأكد تنفيذه بالكامل؛ راجع سجل Bitget قبل إعادة المحاولة")
+    return {"order_id": order_id, "qty": float(info.get("baseVolume", 0)),
+            "quote": float(info.get("quoteVolume", 0)),
+            "price": float(info.get("priceAvg", 0) or 0), "status": info.get("status")}
+
 async def account():
     start = float(await cfg("balance"))
-    realized = await db.fetchval("select coalesce(sum(pnl),0) from trades")
-    locked = await db.fetchval("select coalesce(sum(entry*left_qty),0) from trades where closed is null")
+    realized = await db.fetchval("select coalesce(sum(pnl),0) from trades where mode='paper'")
+    locked = await db.fetchval("select coalesce(sum(entry*left_qty),0) from trades where closed is null and mode='paper'")
     return start, start + realized - locked, start + realized
 
 async def open_trade(sym, sl=None, tp1=None, tp2=None, risk=None):
     async with lock:
         if await db.fetchval("select 1 from trades where symbol=$1 and closed is null", sym):
             return
+        mode = await cfg("mode")
         p, fee = await price(sym), float(await cfg("fee")) / 100
         if risk:
             sl, tp1, tp2 = p - risk, p + risk, p + 2 * risk
         if not (0 < sl < p < tp1 < tp2):
-            raise ValueError("levels")
-        _, cash, equity = await account()
-        size = min(equity * float(await cfg("pct")) / 100, cash / (1 + fee))
-        if size < 1:
-            return await say("⚠️ الرصيد المتاح لا يكفي")
-        qty = size / p
-        await db.execute("insert into trades(symbol,entry,qty,left_qty,sl,tp1,tp2,pnl) values($1,$2,$3,$3,$4,$5,$6,$7)", sym, p, qty, sl, tp1, tp2, -size * fee)
-    await say(f"🟢 شراء وهمي {sym}\nالدخول: {p:g}\nالقيمة: {size:.2f} USDT\nالوقف: {sl:g}\nهدف1: {tp1:g}\nهدف2: {tp2:g}")
+            raise ValueError("مستويات وقف الخسارة والأهداف غير صحيحة")
+        if mode == "live":
+            available = await live_usdt_available()
+            size = min(available * float(await cfg("pct")) / 100, available / (1 + fee))
+            if size < 5:
+                return await say("⚠️ رصيد USDT المتاح أقل من الحد الآمن المبدئي (5 USDT)")
+            fill = await live_order(sym, "buy", size)
+            qty, entry = fill["qty"], fill["price"] or (fill["quote"] / fill["qty"])
+            if qty <= 0 or entry <= 0:
+                raise RuntimeError("تعذر تأكيد كمية أو متوسط سعر تنفيذ الشراء")
+            await db.execute("""insert into trades(symbol,entry,qty,left_qty,sl,tp1,tp2,pnl,mode,buy_order_id)
+                values($1,$2,$3,$3,$4,$5,$6,$7,'live',$8)""", sym, entry, qty, sl, tp1, tp2,
+                -fill["quote"] * fee, fill["order_id"])
+            message = f"🟢 شراء حقيقي مؤكد {sym}\nمتوسط التنفيذ: {entry:g}\nالكمية: {qty:.8g}\nقيمة الأمر: {fill['quote']:.2f} USDT\nالوقف: {sl:g}\nهدف1: {tp1:g}\nهدف2: {tp2:g}\nOrder ID: {fill['order_id']}"
+        else:
+            _, cash, equity = await account()
+            size = min(equity * float(await cfg("pct")) / 100, cash / (1 + fee))
+            if size < 1:
+                return await say("⚠️ الرصيد المتاح لا يكفي")
+            qty = size / p
+            await db.execute("""insert into trades(symbol,entry,qty,left_qty,sl,tp1,tp2,pnl,mode)
+                values($1,$2,$3,$3,$4,$5,$6,$7,'paper')""", sym, p, qty, sl, tp1, tp2, -size * fee)
+            message = f"🟢 شراء وهمي {sym}\nالدخول: {p:g}\nالقيمة: {size:.2f} USDT\nالوقف: {sl:g}\nهدف1: {tp1:g}\nهدف2: {tp2:g}"
+    await say(message)
 
 async def sell(tid, part, reason, p):
     async with lock:
         t = await db.fetchrow("select * from trades where id=$1 and closed is null", tid)
         if not t or (part < 1 and t["got1"]):
             return
-        qty = t["left_qty"] * part
+        qty = float(t["left_qty"]) * part
         fee = float(await cfg("fee")) / 100
-        pnl = (p - t["entry"]) * qty - p * qty * fee
-        if part < 1:
-            await db.execute("update trades set left_qty=left_qty-$2, pnl=pnl+$3, got1=true, sl=entry where id=$1", tid, qty, pnl)
+        if t["mode"] == "live":
+            fill = await live_order(t["symbol"], "sell", qty)
+            sold_qty, exit_price = fill["qty"], fill["price"] or (fill["quote"] / fill["qty"])
+            if sold_qty <= 0:
+                raise RuntimeError("لم يتم تأكيد كمية البيع")
+            # PnL estimate includes configured taker fee; exact exchange fee may differ.
+            pnl = (exit_price - float(t["entry"])) * sold_qty - fill["quote"] * fee
+            remaining = max(0.0, float(t["left_qty"]) - sold_qty)
+            if part < 1:
+                await db.execute("update trades set left_qty=$2, pnl=pnl+$3, got1=true, sl=entry where id=$1", tid, remaining, pnl)
+            elif remaining > max(1e-12, float(t["left_qty"]) * 0.001):
+                await db.execute("update trades set left_qty=$2, pnl=pnl+$3 where id=$1", tid, remaining, pnl)
+            else:
+                await db.execute("update trades set left_qty=0, pnl=pnl+$2, closed=now() where id=$1", tid, pnl)
+            order_note = f"\nOrder ID: {fill['order_id']}"
+            p = exit_price
         else:
-            await db.execute("update trades set left_qty=0, pnl=pnl+$2, closed=now() where id=$1", tid, pnl)
-    await say(f"🔔 {reason} {t['symbol']}\nالسعر: {p:g}\nربح/خسارة البيع: {pnl:+.2f} USDT")
+            sold_qty = qty
+            pnl = (p - float(t["entry"])) * sold_qty - p * sold_qty * fee
+            if part < 1:
+                await db.execute("update trades set left_qty=left_qty-$2, pnl=pnl+$3, got1=true, sl=entry where id=$1", tid, sold_qty, pnl)
+            else:
+                await db.execute("update trades set left_qty=0, pnl=pnl+$2, closed=now() where id=$1", tid, pnl)
+            order_note = ""
+    await say(f"🔔 {reason} {t['symbol']} ({'حقيقي' if t['mode'] == 'live' else 'وهمي'})\nالسعر: {p:g}\nالكمية المباعة: {sold_qty:.8g}\nربح/خسارة تقديري: {pnl:+.2f} USDT{order_note}")
 
 async def watch():
     while True:
@@ -165,7 +279,7 @@ async def scan():
 
 async def stats():
     start, cash, equity = await account()
-    rows = await db.fetch("select pnl from trades where closed is not null")
+    rows = await db.fetch("select pnl from trades where closed is not null and mode='paper'")
     wins = [r["pnl"] for r in rows if r["pnl"] > 0]
     losses = [r["pnl"] for r in rows if r["pnl"] <= 0]
     n = len(rows)
@@ -177,18 +291,20 @@ async def stats():
 
 async def menu():
     on = await cfg("running") == "1"
-    await say(f"🤖 تداول وهمي (Spot)\nالحالة: {'يعمل ✅' if on else 'متوقف ⏸'}", [
+    mode = await cfg("mode")
+    await say(f"🤖 تداول Spot | الوضع: {'حقيقي 🔴' if mode == 'live' else 'وهمي 🟢'}\nالحالة: {'يعمل ✅' if on else 'متوقف ⏸'}", [
         [("⏸ إيقاف" if on else "▶️ تشغيل", "toggle")],
+        [("🔄 تبديل وهمي / حقيقي", "mode")],
         [("📊 الأداء", "stats"), ("📂 المفتوحة", "open")],
         [("🧾 السجل", "history"), ("⚙️ الإعدادات", "settings")]])
 
 async def settings():
     s = {k: await cfg(k) for k in DEFAULTS}
-    await say(f"⚙️ الإعدادات\nالرصيد: {s['balance']}\nنسبة الصفقة: {s['pct']}%\nالعملات: {s['symbols']}\nالفريم: {s['tf']}\nالعمولة: {s['fee']}%\nمصدر الإشارة: {s['source']}", [
+    await say(f"⚙️ الإعدادات\nالرصيد: {s['balance']}\nنسبة الصفقة: {s['pct']}%\nالعملات: {s['symbols']}\nالفريم: {s['tf']}\nالعمولة: {s['fee']}%\nمصدر الإشارة: {s['source']}\nوضع التداول: {'حقيقي' if s['mode'] == 'live' else 'وهمي'}", [
         [("💰 الرصيد", "ask:balance"), ("📐 نسبة الصفقة", "ask:pct")],
         [("🪙 العملات", "ask:symbols"), ("💸 العمولة", "ask:fee")],
         [("1m", "tf:1min"), ("5m", "tf:5min"), ("15m", "tf:15min")],
-        [("🔁 داخلي / ويب هوك", "source")],
+        [("🔁 داخلي / ويب هوك", "source"), ("🔄 وضع وهمي / حقيقي", "mode")],
         [("🗑 تصفير الحساب", "reset?"), ("🏠 القائمة", "menu")]])
 
 async def button(d):
@@ -197,6 +313,25 @@ async def button(d):
     if d == "toggle":
         await setcfg("running", "0" if await cfg("running") == "1" else "1")
         await menu()
+    elif d == "mode":
+        current = await cfg("mode")
+        if current == "paper":
+            await say("⚠️ أنت على وشك تفعيل التداول الحقيقي. أوامر الشراء والبيع التالية ستستخدم أموال حساب Bitget الفعلية. هل تؤكد؟",
+                      [[("🔴 نعم، فعّل الحقيقي", "mode:confirm_live"), ("إلغاء", "settings")]])
+        else:
+            await setcfg("mode", "paper")
+            await say("🟢 تم تفعيل التداول الوهمي. الصفقات المفتوحة تحتفظ بوضعها الأصلي حتى إغلاقها.")
+            await settings()
+    elif d == "mode:confirm_live":
+        try:
+            bitget_credentials()
+            available = await live_usdt_available()
+            await setcfg("mode", "live")
+            await say(f"🔴 تم تفعيل التداول الحقيقي Spot. رصيد USDT المتاح: {available:.2f}\nالأوامر التالية ستنفذ بأموال حقيقية.",
+                      [[("🟢 العودة للوهمي", "mode"), ("⚙️ الإعدادات", "settings")]])
+            await settings()
+        except Exception as e:
+            await say(f"❌ لم يتم تفعيل الحقيقي: {e}")
     elif d == "stats":
         await say(await stats())
     elif d == "open":
@@ -224,8 +359,8 @@ async def button(d):
     elif d == "reset?":
         await say("متأكد؟ سيتم مسح كل الصفقات", [[("نعم، امسح", "reset"), ("إلغاء", "menu")]])
     elif d == "reset":
-        await db.execute("delete from trades")
-        await say("تم تصفير الحساب")
+        await db.execute("delete from trades where mode='paper'")
+        await say("تم تصفير سجل التداول الوهمي فقط. لم يتم حذف أي سجل تداول حقيقي.")
     elif d.startswith("close:"):
         t = await db.fetchrow("select * from trades where id=$1 and closed is null", int(d[6:]))
         if t:
@@ -251,7 +386,7 @@ async def text_input(text):
     except Exception:
         return await say("قيمة غير صحيحة، حاول مرة أخرى")
     if k == "balance":
-        await db.execute("delete from trades")
+        await db.execute("delete from trades where mode='paper'")
     await setcfg(k, val)
     waiting = None
     await settings()
@@ -281,99 +416,40 @@ async def telegram():
             print("telegram", type(e).__name__)
             await asyncio.sleep(5)
 
-def webhook_action(data):
-    """Normalize common TradingView/Chartavia webhook action names."""
-    raw = str(data.get("action") or data.get("signal") or data.get("side") or data.get("type") or "").strip().lower()
-    aliases = {
-        "buy": "buy", "long": "buy", "entry": "buy", "open": "buy", "open_long": "buy",
-        "شراء": "buy", "دخول": "buy",
-        "sell": "sell", "exit": "sell", "close": "sell", "close_long": "sell",
-        "stop_loss": "sell", "sl": "sell", "خروج": "sell", "بيع": "sell",
-        "tp1": "tp1", "take_profit_1": "tp1", "هدف1": "tp1",
-        "tp2": "tp2", "take_profit_2": "tp2", "هدف2": "tp2",
-    }
-    if raw in aliases:
-        return aliases[raw]
-
-    # Generic "alert" is accepted only when its message contains a clear direction.
-    if raw == "alert":
-        msg = " ".join(str(data.get(k, "")) for k in ("message", "text", "alert_message")).lower()
-        words = msg.replace("_", " ").replace("-", " ").split()
-        if any(w in words for w in ("buy", "long", "شراء", "دخول")):
-            return "buy"
-        if any(w in words for w in ("sell", "exit", "close", "خروج", "بيع")):
-            return "sell"
-        if any(w in words for w in ("tp1", "هدف1")):
-            return "tp1"
-        if any(w in words for w in ("tp2", "هدف2")):
-            return "tp2"
-    return None
-
-
-def webhook_symbol(data):
-    raw = data.get("symbol") or data.get("ticker") or data.get("pair") or data.get("market")
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    sym = raw.strip().upper().replace(" ", "")
-    # Common chart suffixes, e.g. BTCUSDT.P or BITGET:BTCUSDT.
-    if ":" in sym:
-        sym = sym.rsplit(":", 1)[-1]
-    if sym.endswith(".P"):
-        sym = sym[:-2]
-    if not sym.isalnum():
-        return None
-    return sym
-
-
 async def hook(req):
     if req.match_info["secret"] != SECRET:
-        return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-
+        return web.Response(status=403)
     try:
-        data = await req.json()
-        if not isinstance(data, dict):
-            return web.json_response({"ok": False, "error": "json_object_required"}, status=400)
-    except Exception:
-        return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
-
-    action = webhook_action(data)
-    sym = webhook_symbol(data)
-    if not action:
-        print("webhook rejected: unsupported_or_ambiguous_action")
-        return web.json_response({"ok": False, "error": "unsupported_or_ambiguous_action"}, status=400)
-    if not sym:
-        print(f"webhook rejected: missing_symbol action={action}")
-        return web.json_response({"ok": False, "error": "missing_or_invalid_symbol"}, status=400)
-    if await cfg("running") != "1" or await cfg("source") != "webhook":
-        return web.json_response({"ok": False, "error": "webhook_disabled"}, status=409)
-
-    try:
-        if action == "buy":
-            try:
-                sl, tp1, tp2 = (float(data[k]) for k in ("sl", "tp1", "tp2"))
-            except (KeyError, TypeError, ValueError):
-                return web.json_response({"ok": False, "error": "buy_requires_numeric_sl_tp1_tp2"}, status=400)
+        d = await req.json()
+        sym = str(d.get("symbol") or d.get("ticker") or d.get("pair") or d.get("market") or "").upper().replace("/", "").strip()
+        action = str(d.get("action") or d.get("side") or "").lower().strip()
+        if not sym:
+            raise ValueError("missing symbol (symbol/ticker/pair/market)")
+        if await cfg("running") != "1" or await cfg("source") != "webhook":
+            return web.json_response({"ok": False, "error": "disabled"}, status=409)
+        if action in ("buy", "long", "entry", "enter"):
+            sl, tp1, tp2 = (float(d[k]) for k in ("sl", "tp1", "tp2"))
             await open_trade(sym, sl, tp1, tp2)
+        elif action in ("sell", "exit", "close", "stop", "stop_loss"):
+            t = await db.fetchrow("select id from trades where symbol=$1 and closed is null", sym)
+            if t:
+                await sell(t["id"], 1, "إشارة خروج", await price(sym))
+        elif action == "alert":
+            await say(f"🔔 تنبيه Webhook: {sym}\n{str(d.get('message') or d.get('text') or 'تنبيه فقط، لم يتم تنفيذ صفقة')[:500]}")
+        elif action in ("tp1", "take_profit_1"):
+            t = await db.fetchrow("select id from trades where symbol=$1 and closed is null", sym)
+            if t:
+                await sell(t["id"], 0.5, "الهدف الأول", await price(sym))
+        elif action in ("tp2", "take_profit_2"):
+            t = await db.fetchrow("select id from trades where symbol=$1 and closed is null", sym)
+            if t:
+                await sell(t["id"], 1, "الهدف الثاني", await price(sym))
         else:
-            trade = await db.fetchrow("select id from trades where symbol=$1 and closed is null", sym)
-            if trade:
-                p = await price(sym)
-                if action == "tp1":
-                    await sell(trade["id"], 0.5, "الهدف الأول من Webhook", p)
-                else:
-                    reason = "الهدف الثاني من Webhook" if action == "tp2" else "إشارة خروج من Webhook"
-                    await sell(trade["id"], 1, reason, p)
-            else:
-                return web.json_response({"ok": False, "error": "no_open_trade_for_symbol"}, status=404)
-    except ValueError as e:
-        print(f"webhook value error: action={action} symbol={sym} reason={str(e)[:120]}")
-        return web.json_response({"ok": False, "error": "invalid_trade_levels_or_symbol"}, status=400)
+            raise ValueError(f"unknown action: {action}")
     except Exception as e:
-        print(f"webhook error: action={action} symbol={sym} type={type(e).__name__}")
-        return web.json_response({"ok": False, "error": "processing_failed"}, status=500)
-
-    print(f"webhook accepted: action={action} symbol={sym}")
-    return web.json_response({"ok": True, "action": action, "symbol": sym})
+        print("webhook error:", type(e).__name__, str(e))
+        return web.json_response({"ok": False, "error": str(e)}, status=400)
+    return web.json_response({"ok": True})
 
 async def connect_db():
     """Tries DATABASE_URL then DATABASE_PUBLIC_URL. Prints the host only, never the password."""
@@ -401,7 +477,9 @@ async def main():
     db = await connect_db()
     await db.execute("""create table if not exists settings(k text primary key, v text);
         create table if not exists trades(id serial primary key, symbol text, entry float8, qty float8, left_qty float8,
-        sl float8, tp1 float8, tp2 float8, got1 bool default false, pnl float8, opened timestamptz default now(), closed timestamptz)""")
+        sl float8, tp1 float8, tp2 float8, got1 bool default false, pnl float8, opened timestamptz default now(), closed timestamptz);
+        alter table trades add column if not exists mode text not null default 'paper';
+        alter table trades add column if not exists buy_order_id text""")
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45))
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="ok"))
